@@ -13,6 +13,9 @@ from Utils.io_utils import load_yaml_config, seed_everything, merge_opts_to_conf
 def parse_args():
     parser = argparse.ArgumentParser(description='PyTorch Training Script')
     parser.add_argument('--name', type=str, default=None)
+    parser.add_argument('--test_subject', '--test-subject', dest='test_subject',
+                        type=str, default=None,
+                        help='explicit LOSO held-out subject for datasets that support it')
 
     parser.add_argument('--config_file', type=str, default=None, 
                         help='path of config file')
@@ -62,6 +65,13 @@ def main():
     
     config = load_yaml_config(args.config_file)
     config = merge_opts_to_config(config, args.opts)
+    dataset_params = config['dataloader']['train_dataset'].get('params', {})
+    if 'test_subject' in dataset_params:
+        if args.test_subject is None:
+            raise ValueError(
+                'This LOSO dataset requires --test-subject; do not rely on a config default.'
+            )
+        dataset_params['test_subject'] = f"{int(args.test_subject):02d}"
 
     logger = Logger(args)
     logger.save_config(config)

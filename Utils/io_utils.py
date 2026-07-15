@@ -10,7 +10,7 @@ import numpy as np
 
 
 def load_yaml_config(path):
-    with open(path) as f:
+    with open(path, encoding='utf-8') as f:
         config = yaml.full_load(f)
     return config
 
@@ -52,7 +52,8 @@ def seed_everything(seed, cudnn_deterministic=False):
         np.random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.deterministic = bool(cudnn_deterministic)
+        torch.backends.cudnn.benchmark = not bool(cudnn_deterministic)
 
     if cudnn_deterministic:
         torch.backends.cudnn.deterministic = True

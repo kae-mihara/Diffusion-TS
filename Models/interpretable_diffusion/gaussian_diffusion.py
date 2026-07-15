@@ -181,16 +181,20 @@ class Diffusion_TS(nn.Module):
         return pred_series, x_start
 
     @torch.no_grad()
-    def sample(self, shape):
+    def sample(self, shape, pbar=None):
         device = self.betas.device
         img = torch.randn(shape, device=device)
-        for t in tqdm(reversed(range(0, self.num_timesteps)),
-                      desc='sampling loop time step', total=self.num_timesteps):
+        steps = reversed(range(0, self.num_timesteps))
+        if pbar is None:
+            steps = tqdm(steps, desc='sampling loop time step', total=self.num_timesteps)
+        for t in steps:
             img, _ = self.p_sample(img, t)
+            if pbar is not None:
+                pbar.update(1)
         return img
 
     @torch.no_grad()
-    def fast_sample(self, shape, clip_denoised=True):
+    def fast_sample(self, shape, clip_denoised=True, pbar=None):
         batch, device, total_timesteps, sampling_timesteps, eta = \
             shape[0], self.betas.device, self.num_timesteps, self.sampling_timesteps, self.eta
 
@@ -201,12 +205,15 @@ class Diffusion_TS(nn.Module):
         time_pairs = list(zip(times[:-1], times[1:]))  # [(T-1, T-2), (T-2, T-3), ..., (1, 0), (0, -1)]
         img = torch.randn(shape, device=device)
 
-        for time, time_next in tqdm(time_pairs, desc='sampling loop time step'):
+        steps = time_pairs if pbar is not None else tqdm(time_pairs, desc='sampling loop time step')
+        for time, time_next in steps:
             time_cond = torch.full((batch,), time, device=device, dtype=torch.long)
             pred_noise, x_start, *_ = self.model_predictions(img, time_cond, clip_x_start=clip_denoised)
 
             if time_next < 0:
                 img = x_start
+                if pbar is not None:
+                    pbar.update(1)
                 continue
 
             alpha = self.alphas_cumprod[time]
@@ -217,16 +224,19 @@ class Diffusion_TS(nn.Module):
             img = x_start * alpha_next.sqrt() + \
                   c * pred_noise + \
                   sigma * noise
+            if pbar is not None:
+                pbar.update(1)
 
         return img
-    
-    def generate_mts(self, batch_size=16, model_kwargs=None, cond_fn=None):
+
+    def generate_mts(self, batch_size=16, model_kwargs=None, cond_fn=None, pbar=None):
         feature_size, seq_length = self.feature_size, self.seq_length
         if cond_fn is not None:
             sample_fn = self.fast_sample_cond if self.fast_sampling else self.sample_cond
-            return sample_fn((batch_size, seq_length, feature_size), model_kwargs=model_kwargs, cond_fn=cond_fn)
+            return sample_fn((batch_size, seq_length, feature_size), model_kwargs=model_kwargs,
+                             cond_fn=cond_fn, pbar=pbar)
         sample_fn = self.fast_sample if self.fast_sampling else self.sample
-        return sample_fn((batch_size, seq_length, feature_size))
+        return sample_fn((batch_size, seq_length, feature_size), pbar=pbar)
 
     @property
     def loss_fn(self):
@@ -454,7 +464,8 @@ class Diffusion_TS(nn.Module):
         shape,
         clip_denoised=True,
         model_kwargs=None,
-        cond_fn=None
+        cond_fn=None,
+        pbar=None
     ):
         """
         Generate samples from the model and yield intermediate samples from
@@ -462,10 +473,14 @@ class Diffusion_TS(nn.Module):
         """
         batch, device = shape[0], self.betas.device
         img = torch.randn(shape, device=device)
-        for t in tqdm(reversed(range(0, self.num_timesteps)),
-                      desc='sampling loop time step', total=self.num_timesteps):
+        steps = reversed(range(0, self.num_timesteps))
+        if pbar is None:
+            steps = tqdm(steps, desc='sampling loop time step', total=self.num_timesteps)
+        for t in steps:
             img, x_start = self.p_sample(img, t, clip_denoised=clip_denoised, cond_fn=cond_fn,
                                          model_kwargs=model_kwargs)
+            if pbar is not None:
+                pbar.update(1)
         return img
 
     def fast_sample_cond(
@@ -473,7 +488,8 @@ class Diffusion_TS(nn.Module):
         shape,
         clip_denoised=True,
         model_kwargs=None,
-        cond_fn=None
+        cond_fn=None,
+        pbar=None
     ):
         batch, device, total_timesteps, sampling_timesteps, eta = \
             shape[0], self.betas.device, self.num_timesteps, self.sampling_timesteps, self.eta
@@ -486,7 +502,8 @@ class Diffusion_TS(nn.Module):
         img = torch.randn(shape, device=device)
         x_start = None
 
-        for time, time_next in tqdm(time_pairs, desc='sampling loop time step'):
+        steps = time_pairs if pbar is not None else tqdm(time_pairs, desc='sampling loop time step')
+        for time, time_next in steps:
             time_cond = torch.full((batch,), time, device=device, dtype=torch.long)
             pred_noise, x_start, *_ = self.model_predictions(img, time_cond, clip_x_start=clip_denoised)
 
@@ -496,6 +513,8 @@ class Diffusion_TS(nn.Module):
 
             if time_next < 0:
                 img = x_start
+                if pbar is not None:
+                    pbar.update(1)
                 continue
 
             alpha = self.alphas_cumprod[time]
@@ -506,6 +525,8 @@ class Diffusion_TS(nn.Module):
             img = x_start * alpha_next.sqrt() + \
                   c * pred_noise + \
                   sigma * noise
+            if pbar is not None:
+                pbar.update(1)
 
         return img
 

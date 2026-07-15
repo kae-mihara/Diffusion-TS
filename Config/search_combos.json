@@ -1,0 +1,12 @@
+{
+    "model.params.n_layer_enc":         [1, 2, 3],
+    "model.params.n_layer_dec":         [2],
+    "model.params.d_model":             [64, 96],
+    "model.params.attn_pd":             [0.0, 0.1],
+    "model.params.resid_pd":            [0.0, 0.1],
+    "model.params.kernel_size":         [1, 5],          
+    "model.params.timesteps":           [500, 1000],
+    "model.params.sampling_timesteps":  [100, 500, 1000],  
+    "solver.ema.decay":                 [0.995],
+    "solver.scheduler.params.warmup":   [100, 500]
+}
