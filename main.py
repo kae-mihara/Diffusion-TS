@@ -58,7 +58,7 @@ def main():
     args = parse_args()
 
     if args.seed is not None:
-        seed_everything(args.seed)
+        seed_everything(args.seed, cudnn_deterministic=args.cudnn_deterministic)
 
     if args.gpu is not None:
         torch.cuda.set_device(args.gpu)

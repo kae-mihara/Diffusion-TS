@@ -100,3 +100,52 @@ def test_guidance_telemetry_summarizes_calls_without_changing_values():
     assert telemetry["scaled_gradient_l2"]["mean"] == pytest.approx(15.0)
     assert telemetry["steps"][0]["guided"] is False
     assert telemetry["steps"][1]["raw_gradient_l2_mean"] == pytest.approx(1.5)
+
+
+def test_robust_clipping_is_saved_restored_and_applied_before_scaling(tmp_path):
+    for subject, value in ((1, 100.0), (2, 0.0), (3, 10.0)):
+        _write_subject(tmp_path, subject, value)
+    clipping = {
+        "schema_version": 1,
+        "method": "per-channel-winsorization",
+        "held_out_subject": "01",
+        "channels": [f"channel_{index}" for index in range(9)],
+        "lower_bounds_mg": [-5.0] * 9,
+        "upper_bounds_mg": [5.0] * 9,
+    }
+
+    dataset = FoGDataset(
+        data_root=tmp_path,
+        window=4,
+        test_subject="01",
+        output_dir=str(tmp_path / "robust"),
+        robust_clipping=clipping,
+    )
+    state = dataset.get_preprocessing_state()
+
+    assert state["version"] == 2
+    assert state["data_min_"] == [0.0] * 9
+    assert state["data_max_"] == [5.0] * 9
+    assert state["robust_clipping"]["upper_bounds_mg"] == [5.0] * 9
+    np.testing.assert_allclose(dataset.test_samples, 1.0)
+
+    restored = FoGDataset(
+        data_root=tmp_path,
+        window=4,
+        test_subject="01",
+        output_dir=str(tmp_path / "robust-restored"),
+        preprocessing_state=state,
+    )
+    np.testing.assert_allclose(restored.samples, dataset.samples)
+    assert restored.get_preprocessing_state() == state
+
+    wrong = {**clipping, "upper_bounds_mg": [6.0] * 9}
+    with pytest.raises(ValueError, match="does not match"):
+        FoGDataset(
+            data_root=tmp_path,
+            window=4,
+            test_subject="01",
+            output_dir=str(tmp_path / "robust-wrong"),
+            preprocessing_state=state,
+            robust_clipping=wrong,
+        )

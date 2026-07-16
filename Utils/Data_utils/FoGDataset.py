@@ -141,6 +141,7 @@ class FoGDataset(Dataset):
         min_annotated_frac: float = 0.5,
         output_dir:         str   = './OUTPUT',
         preprocessing_state: Optional[Mapping[str, Any]] = None,
+        robust_clipping:     Optional[Mapping[str, Any]] = None,
     ) -> None:
         assert period in ('train', 'test'), "period must be 'train' or 'test'"
         os.makedirs(output_dir, exist_ok=True)
@@ -175,11 +176,32 @@ class FoGDataset(Dataset):
         self.period     = period
 
         # Fit on the training pool for a new run. During checkpoint sampling,
-        # restore the exact training-time scaler before normalizing any data.
+        # restore the exact training-time clipping/scaler state before normalizing data.
         if preprocessing_state is None:
+            self.robust_clipping = self._validate_robust_clipping(
+                robust_clipping,
+                expected_subject=test_subject,
+                expected_var_num=C,
+            )
+            fit_feats = self._apply_clipping(pool_feats)
             self.scaler = MinMaxScaler()
-            self.scaler.fit(pool_feats.reshape(-1, C))
+            self.scaler.fit(fit_feats.reshape(-1, C))
         else:
+            saved_clipping = preprocessing_state.get("robust_clipping")
+            self.robust_clipping = self._validate_robust_clipping(
+                saved_clipping,
+                expected_subject=test_subject,
+                expected_var_num=C,
+            )
+            requested_clipping = self._validate_robust_clipping(
+                robust_clipping,
+                expected_subject=test_subject,
+                expected_var_num=C,
+            )
+            if requested_clipping is not None and requested_clipping != self.robust_clipping:
+                raise ValueError(
+                    "Requested robust clipping does not match the preprocessing checkpoint."
+                )
             self.scaler = self._scaler_from_state(
                 preprocessing_state,
                 expected_subject=test_subject,
@@ -199,6 +221,51 @@ class FoGDataset(Dataset):
         self.test_subject = test_subject
 
     @staticmethod
+    def _validate_robust_clipping(
+        state: Optional[Mapping[str, Any]],
+        expected_subject: str,
+        expected_var_num: int,
+    ) -> Optional[dict]:
+        if state is None:
+            return None
+        required = {
+            "schema_version", "method", "held_out_subject", "channels",
+            "lower_bounds_mg", "upper_bounds_mg",
+        }
+        missing = sorted(required.difference(state))
+        if missing:
+            raise ValueError(f"Incomplete robust_clipping; missing: {missing}")
+        if int(state["schema_version"]) != 1:
+            raise ValueError(
+                f"Unsupported robust_clipping schema: {state['schema_version']}"
+            )
+        if state["method"] != "per-channel-winsorization":
+            raise ValueError(f"Unsupported robust clipping method: {state['method']}")
+        held_out_subject = f"{int(state['held_out_subject']):02d}"
+        if held_out_subject != expected_subject:
+            raise ValueError(
+                "Robust clipping held-out subject mismatch: "
+                f"state={held_out_subject}, requested={expected_subject}"
+            )
+        channels = list(state["channels"])
+        if len(channels) != expected_var_num:
+            raise ValueError("Robust clipping channel count mismatch")
+        lower = np.asarray(state["lower_bounds_mg"], dtype=np.float64)
+        upper = np.asarray(state["upper_bounds_mg"], dtype=np.float64)
+        if lower.shape != (expected_var_num,) or upper.shape != (expected_var_num,):
+            raise ValueError("Robust clipping bound shape mismatch")
+        if not np.isfinite(lower).all() or not np.isfinite(upper).all():
+            raise ValueError("Robust clipping bounds must be finite")
+        if not np.all(lower < upper):
+            raise ValueError("Robust clipping lower bounds must be below upper bounds")
+        canonical = dict(state)
+        canonical["held_out_subject"] = held_out_subject
+        canonical["channels"] = channels
+        canonical["lower_bounds_mg"] = lower.astype(float).tolist()
+        canonical["upper_bounds_mg"] = upper.astype(float).tolist()
+        return canonical
+
+    @staticmethod
     def _scaler_from_state(
         state: Mapping[str, Any],
         expected_subject: str,
@@ -215,7 +282,7 @@ class FoGDataset(Dataset):
         missing = sorted(required.difference(state))
         if missing:
             raise ValueError(f"Incomplete preprocessing_state; missing: {missing}")
-        if int(state["version"]) != 1:
+        if int(state["version"]) not in (1, 2):
             raise ValueError(f"Unsupported preprocessing_state version: {state['version']}")
         checks = {
             "test_subject": (f"{int(state['test_subject']):02d}", expected_subject),
@@ -248,8 +315,8 @@ class FoGDataset(Dataset):
 
     def get_preprocessing_state(self) -> dict:
         """Return a torch/json-serializable snapshot of the fitted scaler."""
-        return {
-            "version": 1,
+        state = {
+            "version": 2 if self.robust_clipping is not None else 1,
             "test_subject": self.test_subject,
             "window": int(self.window),
             "var_num": int(self.var_num),
@@ -263,12 +330,23 @@ class FoGDataset(Dataset):
             "n_features_in_": int(self.scaler.n_features_in_),
             "n_samples_seen_": int(self.scaler.n_samples_seen_),
         }
+        if self.robust_clipping is not None:
+            state["robust_clipping"] = self.robust_clipping
+        return state
 
     # ------------------------------------------------------------------ #
     # Normalization
     # ------------------------------------------------------------------ #
 
+    def _apply_clipping(self, data: np.ndarray) -> np.ndarray:
+        if self.robust_clipping is None:
+            return data
+        lower = np.asarray(self.robust_clipping["lower_bounds_mg"], dtype=np.float64)
+        upper = np.asarray(self.robust_clipping["upper_bounds_mg"], dtype=np.float64)
+        return np.clip(data, lower, upper).astype(np.float32, copy=False)
+
     def _apply_norm(self, data: np.ndarray) -> np.ndarray:
+        data = self._apply_clipping(data)
         N, T, C = data.shape
         flat = self.scaler.transform(data.reshape(-1, C))
         if self.auto_norm:
@@ -276,6 +354,7 @@ class FoGDataset(Dataset):
         return flat.reshape(N, T, C).astype(np.float32)
 
     def normalize(self, sq: np.ndarray) -> np.ndarray:
+        sq = self._apply_clipping(sq)
         shape = sq.shape
         flat  = self.scaler.transform(sq.reshape(-1, self.var_num))
         if self.auto_norm:
