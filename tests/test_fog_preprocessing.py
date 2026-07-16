@@ -3,7 +3,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from Utils.Data_utils.FoGDataset import FoGDataset
 
 
@@ -64,3 +63,40 @@ def test_sample_name_subject_resolution():
     assert module._resolve_test_subject("fog_s02_c7", "2") == "02"
     with pytest.raises(ValueError, match="Fold mismatch"):
         module._resolve_test_subject("fog_s02", "03")
+
+
+def test_guidance_telemetry_summarizes_calls_without_changing_values():
+    module_path = Path(__file__).resolve().parents[1] / "conditional_sample.py"
+    spec = importlib.util.spec_from_file_location("conditional_sample_telemetry", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    records = [
+        {
+            "timestep": module.torch.tensor(900),
+            "raw_l2": None,
+            "scaled_l2": None,
+        },
+        {
+            "timestep": module.torch.tensor(100),
+            "raw_l2": module.torch.tensor([1.0, 2.0]),
+            "scaled_l2": module.torch.tensor([10.0, 20.0]),
+        },
+    ]
+    telemetry = module._build_guidance_telemetry(
+        records,
+        target_class=1,
+        scale=10,
+        t_max=500,
+        sampling_timesteps=200,
+        diffusion_timesteps=1000,
+    )
+
+    assert telemetry["sampler_regime"] == "fast"
+    assert telemetry["total_cond_fn_calls"] == 2
+    assert telemetry["guided_cond_fn_calls"] == 1
+    assert telemetry["skipped_cond_fn_calls"] == 1
+    assert telemetry["raw_gradient_l2"]["mean"] == pytest.approx(1.5)
+    assert telemetry["scaled_gradient_l2"]["mean"] == pytest.approx(15.0)
+    assert telemetry["steps"][0]["guided"] is False
+    assert telemetry["steps"][1]["raw_gradient_l2_mean"] == pytest.approx(1.5)

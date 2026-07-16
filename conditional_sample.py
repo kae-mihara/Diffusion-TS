@@ -31,13 +31,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-import torch
 import numpy as np
+import torch
 import torch.nn.functional as F
-
-from engine.solver import Trainer
 from Data.build_dataloader import build_dataloader
-from Utils.io_utils import load_yaml_config, seed_everything, instantiate_from_config
+from engine.solver import Trainer
+from Utils.io_utils import instantiate_from_config, load_yaml_config, seed_everything
 
 
 def parse_args():
@@ -61,6 +60,11 @@ def parse_args():
                    help='only apply guidance for diffusion t < t_max; the classifier is '
                         'untrained above classifier_t_max, where its gradients corrupt the '
                         'trajectory. Defaults to config solver.classifier_t_max.')
+    p.add_argument('--sampling-timesteps', type=int, default=None,
+                   help='override model.params.sampling_timesteps for this sampling run; '
+                        'must be in [1, model.params.timesteps]')
+    p.add_argument('--guidance-telemetry-output', type=str, default=None,
+                   help='optional JSON path for per-step guidance call and gradient-norm telemetry')
     p.add_argument('--output', type=str, default='OUTPUT')
     p.add_argument('--gpu', type=int, default=0)
     p.add_argument('--seed', type=int, default=12345)
@@ -108,6 +112,90 @@ def _git_state(repo_root):
         return {'commit': None, 'dirty': None}
 
 
+def _numeric_summary(values):
+    values = np.asarray(values, dtype=np.float64)
+    if values.size == 0:
+        return {
+            'count': 0,
+            'min': None,
+            'q25': None,
+            'median': None,
+            'q75': None,
+            'max': None,
+            'mean': None,
+            'std': None,
+        }
+    return {
+        'count': int(values.size),
+        'min': float(values.min()),
+        'q25': float(np.quantile(values, 0.25)),
+        'median': float(np.quantile(values, 0.50)),
+        'q75': float(np.quantile(values, 0.75)),
+        'max': float(values.max()),
+        'mean': float(values.mean()),
+        'std': float(values.std()),
+    }
+
+
+def _build_guidance_telemetry(records, *, target_class, scale, t_max,
+                              sampling_timesteps, diffusion_timesteps):
+    timesteps = torch.stack([record['timestep'] for record in records]).cpu().numpy()
+    guided_records = [record for record in records if record['raw_l2'] is not None]
+    raw_by_step = [record['raw_l2'].cpu().numpy() for record in guided_records]
+    scaled_by_step = [record['scaled_l2'].cpu().numpy() for record in guided_records]
+    raw_values = np.concatenate(raw_by_step) if raw_by_step else np.array([], dtype=np.float64)
+    scaled_values = (
+        np.concatenate(scaled_by_step) if scaled_by_step else np.array([], dtype=np.float64)
+    )
+    step_rows = []
+    guided_index = 0
+    for call_index, (record, timestep) in enumerate(zip(records, timesteps.tolist())):
+        row = {
+            'call_index': call_index,
+            'timestep': int(timestep),
+            'guided': record['raw_l2'] is not None,
+        }
+        if record['raw_l2'] is not None:
+            raw = raw_by_step[guided_index]
+            scaled = scaled_by_step[guided_index]
+            guided_index += 1
+            row.update({
+                'batch_size': int(raw.size),
+                'raw_gradient_l2_mean': float(raw.mean()),
+                'raw_gradient_l2_std': float(raw.std()),
+                'scaled_gradient_l2_mean': float(scaled.mean()),
+                'scaled_gradient_l2_std': float(scaled.std()),
+            })
+        else:
+            row.update({
+                'batch_size': 0,
+                'raw_gradient_l2_mean': None,
+                'raw_gradient_l2_std': None,
+                'scaled_gradient_l2_mean': None,
+                'scaled_gradient_l2_std': None,
+            })
+        step_rows.append(row)
+    guided_calls = len(guided_records)
+    return {
+        'schema_version': 1,
+        'target_class': int(target_class),
+        'guidance_scale': float(scale),
+        'guidance_t_max': int(t_max),
+        'sampling_timesteps': int(sampling_timesteps),
+        'diffusion_timesteps': int(diffusion_timesteps),
+        'sampler_regime': (
+            'fast' if sampling_timesteps < diffusion_timesteps else 'full'
+        ),
+        'total_cond_fn_calls': len(records),
+        'guided_cond_fn_calls': guided_calls,
+        'skipped_cond_fn_calls': len(records) - guided_calls,
+        'guided_sample_gradient_observations': int(raw_values.size),
+        'raw_gradient_l2': _numeric_summary(raw_values),
+        'scaled_gradient_l2': _numeric_summary(scaled_values),
+        'steps': step_rows,
+    }
+
+
 def main():
     args = parse_args()
     if args.num <= 0 or args.size_every <= 0:
@@ -126,6 +214,19 @@ def main():
 
     config_path = Path(args.config_file).resolve()
     config = load_yaml_config(str(config_path))
+    diffusion_timesteps = int(config['model']['params']['timesteps'])
+    configured_sampling_timesteps = int(config['model']['params']['sampling_timesteps'])
+    effective_sampling_timesteps = (
+        configured_sampling_timesteps
+        if args.sampling_timesteps is None
+        else int(args.sampling_timesteps)
+    )
+    if not 1 <= effective_sampling_timesteps <= diffusion_timesteps:
+        raise ValueError(
+            '--sampling-timesteps must be in '
+            f'[1, {diffusion_timesteps}], got {effective_sampling_timesteps}'
+        )
+    config['model']['params']['sampling_timesteps'] = effective_sampling_timesteps
     dataset_params = config['dataloader']['train_dataset']['params']
     dataset_params['test_subject'] = test_subject
 
@@ -152,6 +253,7 @@ def main():
             f'scaler with subject {test_subject} held out. Regenerate the checkpoint '
             'for exact preprocessing provenance.',
             RuntimeWarning,
+            stacklevel=2,
         )
 
     # --- diffusion model (+ EMA) ---
@@ -184,6 +286,7 @@ def main():
     # garbage and, accumulated over the sampling trajectory, collapse every target
     # to one class. Gate guidance to the trained range.
     t_max = args.t_max if args.t_max is not None else config['solver'].get('classifier_t_max', 500)
+    guidance_records = []
 
     def cond_fn(x, t, **kwargs):
         # scale * grad_x log p(y=target_class | x_t, t), zeroed where t >= t_max.
@@ -191,6 +294,9 @@ def main():
         # above t_max the gradient would be gated to zero anyway -- skip the
         # classifier forward/backward entirely instead of computing then discarding it.
         if bool((t >= t_max).all()):
+            if args.guidance_telemetry_output is not None:
+                guidance_records.append({'timestep': t[0].detach(), 'raw_l2': None,
+                                         'scaled_l2': None})
             return torch.zeros_like(x)
         gate = (t < t_max).float().view(-1, *([1] * (x.dim() - 1)))
         with torch.enable_grad():
@@ -199,7 +305,18 @@ def main():
             log_p = F.log_softmax(logits, dim=-1)
             score = log_p[:, target_class].sum()
             grad = torch.autograd.grad(score, x_in)[0]
-        return scale * gate * grad
+        scaled_grad = scale * gate * grad
+        if args.guidance_telemetry_output is not None:
+            raw_l2 = torch.linalg.vector_norm(grad.detach().flatten(start_dim=1), dim=1)
+            scaled_l2 = torch.linalg.vector_norm(
+                scaled_grad.detach().flatten(start_dim=1), dim=1
+            )
+            guidance_records.append({
+                'timestep': t[0].detach(),
+                'raw_l2': raw_l2,
+                'scaled_l2': scaled_l2,
+            })
+        return scaled_grad
 
     samples = trainer.sample(
         num=args.num,
@@ -209,6 +326,24 @@ def main():
         cond_fn=cond_fn,
     )
     samples = samples[:args.num]
+
+    telemetry_path = None
+    if args.guidance_telemetry_output is not None:
+        telemetry_path = Path(args.guidance_telemetry_output).resolve()
+        telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+        telemetry = _build_guidance_telemetry(
+            guidance_records,
+            target_class=target_class,
+            scale=scale,
+            t_max=t_max,
+            sampling_timesteps=effective_sampling_timesteps,
+            diffusion_timesteps=diffusion_timesteps,
+        )
+        telemetry_tmp = telemetry_path.with_suffix(telemetry_path.suffix + '.tmp')
+        with open(telemetry_tmp, 'w', encoding='utf-8') as handle:
+            json.dump(telemetry, handle, indent=2, ensure_ascii=False)
+            handle.write('\n')
+        os.replace(telemetry_tmp, telemetry_path)
 
     # Inverse-transform to original sensor scale (handles [-1,1]->[0,1] + scaler).
     samples = dataset.unnormalize(samples)
@@ -240,6 +375,14 @@ def main():
         'seed': args.seed,
         'guidance_scale': scale,
         'guidance_t_max': t_max,
+        'sampling_timesteps': effective_sampling_timesteps,
+        'sampling_timesteps_source': (
+            'config' if args.sampling_timesteps is None else 'command_line_override'
+        ),
+        'diffusion_timesteps': diffusion_timesteps,
+        'sampler_regime': (
+            'fast' if effective_sampling_timesteps < diffusion_timesteps else 'full'
+        ),
         'diffusion_milestone': args.milestone,
         'classifier_milestone': args.classifier_milestone,
         'config_path': str(config_path),
@@ -252,6 +395,10 @@ def main():
         'preprocessing_state_sha256': preprocessing_digest,
         'output_path': str(Path(out_path).resolve()),
         'output_sha256': _sha256(out_path),
+        'guidance_telemetry_path': None if telemetry_path is None else str(telemetry_path),
+        'guidance_telemetry_sha256': (
+            None if telemetry_path is None else _sha256(telemetry_path)
+        ),
         'repository': _git_state(Path(__file__).resolve().parent),
         'torch_version': torch.__version__,
         'numpy_version': np.__version__,
